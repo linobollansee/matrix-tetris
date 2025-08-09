@@ -1,0 +1,388 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Matrix Tetris — Characters & Colors</title>
+  <style>
+    html,body{height:100%;margin:0;background:#000;display:flex;align-items:center;justify-content:center;font-family:monospace}
+    .wrap{display:flex;gap:18px;align-items:flex-start}
+    canvas{image-rendering:pixelated}
+    #ui{color:#0f0;font-size:14px;line-height:1.4}
+    .panel{background:rgba(0,0,0,0.5);padding:12px;border-radius:8px;box-shadow:0 6px 20px rgba(0,255,100,0.05)}
+    h1{font-size:18px;margin:0 0 8px 0;color:#9f9}
+    p{margin:6px 0}
+    button{background:#071; color:#cfc;border:1px solid rgba(255,255,255,0.06);padding:6px 10px;border-radius:6px}
+    .small{font-size:12px;color:#8f8}
+    .hint{color:#6f6;margin-top:8px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div style="position:relative">
+      <!-- two layered canvases: background rain + tetris -->
+      <canvas id="rain" width="320" height="640" style="position:absolute;left:0;top:0;z-index:0"></canvas>
+      <canvas id="game" width="320" height="640" style="position:relative;z-index:1;border:4px solid rgba(0,255,100,0.06);background:transparent"></canvas>
+    </div>
+
+    <div id="ui" class="panel">
+      <h1>Matrix Tetris</h1>
+      <p><strong>Score:</strong> <span id="score">0</span></p>
+      <p><strong>Level:</strong> <span id="level">1</span></p>
+      <p><strong>Next:</strong></p>
+      <canvas id="next" width="120" height="120" style="background:rgba(0,0,0,0.2);display:block;margin-bottom:8px;border-radius:6px"></canvas>
+      <button id="start">Start / Restart</button>
+      <p class="small">Controls: ← → (move) &nbsp; ↑ (rotate) &nbsp; ↓ (soft drop) &nbsp; Space (hard drop) &nbsp; P (pause)</p>
+      <p class="hint">Blocks are drawn with matrix-rain characters and glowing colors.</p>
+    </div>
+  </div>
+
+  <script>
+  // Matrix Tetris — Single-file implementation
+  // Grid: 10x20, each cell 32px (320x640 canvas)
+
+  const COLS = 10, ROWS = 20, CELL = 32;
+  const gameCanvas = document.getElementById('game');
+  const gctx = gameCanvas.getContext('2d');
+  const rainCanvas = document.getElementById('rain');
+  const rctx = rainCanvas.getContext('2d');
+  const nextCanvas = document.getElementById('next');
+  const nctx = nextCanvas.getContext('2d');
+
+  const scoreEl = document.getElementById('score');
+  const levelEl = document.getElementById('level');
+  const startBtn = document.getElementById('start');
+
+  // Matrix characters pool
+  const CHARS = 'ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜｦﾝ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  function randChar(){ return CHARS[Math.floor(Math.random()*CHARS.length)]; }
+
+  // Tetromino definitions (4x4 matrices)
+  const TETROMINO = {
+    I: [[0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0]],
+    J: [[1,0,0],[1,1,1],[0,0,0]],
+    L: [[0,0,1],[1,1,1],[0,0,0]],
+    O: [[1,1],[1,1]],
+    S: [[0,1,1],[1,1,0],[0,0,0]],
+    T: [[0,1,0],[1,1,1],[0,0,0]],
+    Z: [[1,1,0],[0,1,1],[0,0,0]]
+  };
+
+  const COLORS = ['#7CFC00','#00FA9A','#00FFFF','#7FFFD4','#ADFF2F','#40E0D0','#66CDAA'];
+
+  // Game state
+  let grid, current, next, pos, score=0, level=1, lines=0, dropInterval=800, dropTimer=0, lastTime=0, paused=false, gameOver=false;
+
+  function makeGrid(){ return Array.from({length:ROWS},()=>Array(COLS).fill(0)); }
+
+  function copyMatrix(m){ return m.map(r=>r.slice()); }
+
+  function spawnPiece(type){
+    const shape = copyMatrix(Array.isArray(TETROMINO[type][0]) ? TETROMINO[type] : TETROMINO[type]);
+    // ensure 3x3 or 4x4 consistency: normalize to minimal bounding square
+    const size = shape.length;
+    return {type,shape,color:COLORS[Math.floor(Math.random()*COLORS.length)],chars:randomCharsForShape(shape)};
+  }
+
+  function randomCharsForShape(shape){
+    const res = [];
+    for(let r=0;r<shape.length;r++){
+      res[r]=[];
+      for(let c=0;c<shape[r].length;c++) res[r][c]=randChar();
+    }
+    return res;
+  }
+
+  function rotate(matrix){
+    const N = matrix.length;
+    const res = Array.from({length:N},()=>Array(N).fill(0));
+    for(let r=0;r<N;r++) for(let c=0;c<N;c++) res[c][N-1-r]=matrix[r][c];
+    return res;
+  }
+
+  function collide(grid,shape,offset){
+    for(let r=0;r<shape.length;r++){
+      for(let c=0;c<shape[r].length;c++){
+        if(shape[r][c]){
+          const x = c + offset.x;
+          const y = r + offset.y;
+          if(x<0 || x>=COLS || y>=ROWS) return true;
+          if(y>=0 && grid[y][x]) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function merge(grid,shape,offset,piece){
+    for(let r=0;r<shape.length;r++){
+      for(let c=0;c<shape[r].length;c++){
+        if(shape[r][c]){
+          const x=c+offset.x, y=r+offset.y;
+          if(y>=0) grid[y][x]={color:piece.color,char:piece.chars[r][c]};
+        }
+      }
+    }
+  }
+
+  function clearLines(){
+    let full=0;
+    for(let r=ROWS-1;r>=0;r--){
+      if(grid[r].every(cell=>cell!==0)){
+        grid.splice(r,1);
+        grid.unshift(Array(COLS).fill(0));
+        full++;
+        r++; // recheck same row index after splicing
+      }
+    }
+    if(full>0){
+      const points = [0,100,300,500,800];
+      score += points[full] || full*1000;
+      lines += full;
+      level = Math.floor(lines/10)+1;
+      dropInterval = Math.max(80,800 - (level-1)*60);
+      scoreEl.textContent = score;
+      levelEl.textContent = level;
+    }
+  }
+
+  function newPiece(){
+    current = next || spawnPiece(randomType());
+    next = spawnPiece(randomType());
+    pos = {x: Math.floor((COLS - current.shape[0].length)/2), y: -current.shape.length};
+    // if immediate collision -> game over
+    if(collide(grid,current.shape,pos)){
+      gameOver=true; paused=true;
+    }
+    drawNext();
+  }
+
+  function randomType(){
+    const keys = Object.keys(TETROMINO);
+    return keys[Math.floor(Math.random()*keys.length)];
+  }
+
+  function softDrop(){
+    pos.y++;
+    if(collide(grid,current.shape,pos)){
+      pos.y--;
+      lockPiece();
+    }
+  }
+
+  function hardDrop(){
+    while(!collide(grid,current.shape,{x:pos.x,y:pos.y+1})) pos.y++;
+    lockPiece();
+  }
+
+  function lockPiece(){
+    merge(grid,current.shape,pos,current);
+    clearLines();
+    newPiece();
+  }
+
+  function move(dx){
+    const newPos = {x: pos.x+dx, y: pos.y};
+    if(!collide(grid,current.shape,newPos)) pos.x=newPos.x;
+  }
+
+  function rotatePiece(){
+    const rotated = rotate(current.shape);
+    // try wall-kick offsets
+    const kicks = [0,-1,1,-2,2];
+    for(let k of kicks){
+      if(!collide(grid,rotated,{x:pos.x+k,y:pos.y})){
+        current.shape=rotated;
+        current.chars = rotate(current.chars);
+        pos.x += k;
+        return;
+      }
+    }
+  }
+
+  // Drawing helpers
+  function drawCell(ctx,x,y,color,char,glow=true){
+    const px = x*CELL, py = y*CELL;
+    ctx.save();
+    if(glow){
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 18;
+    }
+    // background subtle
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.fillRect(px+1,py+1,CELL-2,CELL-2);
+    // char
+    ctx.textBaseline='middle';
+    ctx.textAlign='center';
+    ctx.font = (CELL-6)+'px monospace';
+    // stroke for contrast
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+    ctx.strokeText(char, px+CELL/2, py+CELL/2+1);
+    ctx.fillStyle = color;
+    ctx.fillText(char, px+CELL/2, py+CELL/2+1);
+    ctx.restore();
+  }
+
+  function drawGrid(){
+    gctx.clearRect(0,0,gameCanvas.width,gameCanvas.height);
+    // draw placed blocks
+    for(let r=0;r<ROWS;r++){
+      for(let c=0;c<COLS;c++){
+        const cell = grid[r][c];
+        if(cell){
+          drawCell(gctx,c,r,cell.color,cell.char,true);
+        } else {
+          // faint grid dots
+          gctx.fillStyle = 'rgba(0,255,100,0.02)';
+          gctx.fillRect(c*CELL+1,r*CELL+1, CELL-2, CELL-2);
+        }
+      }
+    }
+    // draw current piece
+    if(current){
+      for(let r=0;r<current.shape.length;r++){
+        for(let c=0;c<current.shape[r].length;c++){
+          if(current.shape[r][c]){
+            const x=c+pos.x, y=r+pos.y;
+            if(y>=0) drawCell(gctx,x,y,current.color,current.chars[r][c],true);
+          }
+        }
+      }
+    }
+    // grid border
+    gctx.strokeStyle = 'rgba(0,255,100,0.12)';
+    gctx.lineWidth = 2;
+    gctx.strokeRect(0,0,COLS*CELL,ROWS*CELL);
+  }
+
+  function drawNext(){
+    nctx.clearRect(0,0,nextCanvas.width,nextCanvas.height);
+    nctx.fillStyle='rgba(0,0,0,0.0)';nctx.fillRect(0,0,nextCanvas.width,nextCanvas.height);
+    if(!next) return;
+    const size = next.shape.length;
+    const scale = Math.min(nextCanvas.width/(size*CELL), nextCanvas.height/(size*CELL));
+    nctx.save();
+    nctx.translate((nextCanvas.width - size*CELL*scale)/2, (nextCanvas.height - size*CELL*scale)/2);
+    nctx.scale(scale,scale);
+    for(let r=0;r<size;r++){
+      for(let c=0;c<size;c++){
+        if(next.shape[r][c]){
+          // draw char block smaller
+          const px = c*CELL, py = r*CELL;
+          nctx.textBaseline='middle';nctx.textAlign='center';nctx.font=(CELL-10)+'px monospace';
+          nctx.shadowColor = next.color;nctx.shadowBlur=10;
+          nctx.strokeStyle='rgba(0,0,0,0.6)';nctx.lineWidth=2;
+          nctx.strokeText(next.chars[r][c], px+CELL/2, py+CELL/2+1);
+          nctx.fillStyle = next.color;
+          nctx.fillText(next.chars[r][c], px+CELL/2, py+CELL/2+1);
+        }
+      }
+    }
+    nctx.restore();
+  }
+
+  // Matrix rain background effect
+  const cols = Math.floor(rainCanvas.width/16);
+  const drops = Array(cols).fill(1);
+
+  function drawRain(){
+    // fade background
+    rctx.fillStyle = 'rgba(0,0,0,0.08)';
+    rctx.fillRect(0,0,rainCanvas.width,rainCanvas.height);
+    rctx.font = '16px monospace';
+    for(let i=0;i<drops.length;i++){
+      const x = i*16;
+      const y = drops[i]*16;
+      const ch = randChar();
+      rctx.fillStyle = 'rgba(0,255,70,0.9)';
+      rctx.fillText(ch, x, y);
+      // highlight head
+      rctx.fillStyle = 'rgba(180,255,180,0.9)';
+      rctx.fillText(ch, x, y-16);
+      drops[i] = drops[i] > rainCanvas.height/16 || Math.random()>0.995 ? 0 : drops[i]+1;
+    }
+  }
+
+  // Input
+  window.addEventListener('keydown',e=>{
+    if(e.key==='ArrowLeft'){ e.preventDefault(); move(-1); drawGrid(); }
+    if(e.key==='ArrowRight'){ e.preventDefault(); move(1); drawGrid(); }
+    if(e.key==='ArrowDown'){ e.preventDefault(); softDrop(); drawGrid(); }
+    if(e.key==='ArrowUp'){ e.preventDefault(); rotatePiece(); drawGrid(); }
+    if(e.code==='Space'){ e.preventDefault(); hardDrop(); drawGrid(); }
+    if(e.key==='p' || e.key==='P'){ paused = !paused; if(!paused){ lastTime=performance.now(); loop(lastTime); } }
+  });
+
+  startBtn.addEventListener('click',()=>startGame());
+
+  function startGame(){
+    grid = makeGrid(); score=0; level=1; lines=0; dropInterval=800; paused=false; gameOver=false;
+    next = spawnPiece(randomType()); current = null; newPiece();
+    scoreEl.textContent = score; levelEl.textContent = level;
+    lastTime = performance.now();
+    requestAnimationFrame(loop);
+  }
+
+  function loop(time){
+    if(paused) return;
+    const delta = time - lastTime;
+    lastTime = time;
+    dropTimer += delta;
+    if(dropTimer > dropInterval){
+      dropTimer = 0;
+      softDrop();
+    }
+    // draw
+    drawGrid();
+    // draw rain a bit faster
+    drawRain();
+    if(!gameOver) requestAnimationFrame(loop);
+    else {
+      // big GAME OVER overlay
+      gctx.fillStyle='rgba(0,0,0,0.6)';
+      gctx.fillRect(0,0,gameCanvas.width,gameCanvas.height);
+      gctx.fillStyle='#0f0';
+      gctx.font='40px monospace';
+      gctx.textAlign='center';
+      gctx.fillText('GAME OVER', gameCanvas.width/2, gameCanvas.height/2 - 20);
+      gctx.font='18px monospace';
+      gctx.fillText('Click Start to try again', gameCanvas.width/2, gameCanvas.height/2+20);
+    }
+  }
+
+  // initial draw & adapt canvas sizes for crispness
+  function fixDPI(){
+    [gameCanvas, rainCanvas, nextCanvas].forEach(c=>{
+      const rect = c.getBoundingClientRect();
+      const dpr = window.devicePixelRatio||1;
+      c.width = rect.width * dpr;
+      c.height = rect.height * dpr;
+      const ctx = c.getContext('2d');
+      ctx.setTransform(dpr,0,0,dpr,0,0);
+    });
+  }
+
+  // Responsive setup
+  function init(){
+    // set canvases CSS sizes
+    gameCanvas.style.width = (COLS*CELL)+'px';
+    gameCanvas.style.height = (ROWS*CELL)+'px';
+    rainCanvas.style.width = gameCanvas.style.width;
+    rainCanvas.style.height = gameCanvas.style.height;
+
+    nextCanvas.style.width = '120px';
+    nextCanvas.style.height = '120px';
+
+    fixDPI();
+    // start an initial idle rain animation
+    setInterval(()=>{ drawRain(); }, 80);
+    startGame();
+  }
+
+  window.addEventListener('resize',()=>{ fixDPI(); });
+  init();
+  </script>
+</body>
+</html>
